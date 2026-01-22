@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Multiplayer Rock Paper Scissors (Canvas)</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0b0f14; color:#e8eef7; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    #wrap { height:100%; display:grid; place-items:center; }
+    #ui {
+      position: fixed; top: 14px; left: 14px; right: 14px;
+      display:flex; gap:12px; flex-wrap:wrap; align-items:center; justify-content:space-between;
+      pointer-events:none;
+    }
+    .panel {
+      pointer-events:auto;
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.10);
+      border-radius: 14px;
+      padding: 10px 12px;
+      backdrop-filter: blur(6px);
+      display:flex; gap:10px; align-items:center; flex-wrap:wrap;
+    }
+    input, button {
+      background: rgba(255,255,255,0.08);
+      color:#e8eef7;
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+      outline: none;
+    }
+    button { cursor:pointer; }
+    button:hover { background: rgba(255,255,255,0.12); }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    .small { font-size:12px; opacity:0.85; }
+    #canvas {
+      width: min(980px, 96vw);
+      height: min(560px, 72vh);
+      border-radius: 22px;
+      border: 1px solid rgba(255,255,255,0.10);
+      background: radial-gradient(1200px 600px at 50% 20%, rgba(120,170,255,0.10), transparent),
+                  radial-gradient(900px 500px at 20% 80%, rgba(255,120,180,0.08), transparent),
+                  rgba(255,255,255,0.03);
+      display:block;
+    }
+    .moves button { min-width: 110px; }
+    .badge { padding:6px 10px; border-radius:999px; border:1px solid rgba(255,255,255,0.14); background:rgba(255,255,255,0.06); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; letter-spacing:0.5px; }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="ui">
+  <div class="panel" style="flex:1 1 auto;">
+    <div class="badge" id="status">Disconnected</div>
+    <div class="small" id="hint">Start by hosting or joining a room.</div>
+  </div>
+
+  <div class="panel">
+    <button id="btnHost">Host</button>
+    <span class="small">or</span>
+    <input id="joinCode" class="mono" placeholder="ROOM CODE" maxlength="8" style="width:140px; text-transform:uppercase;" />
+    <button id="btnJoin">Join</button>
+    <button id="btnLeave" disabled>Leave</button>
+  </div>
+
+  <div class="panel moves">
+    <button id="btnRock" disabled>🪨 Rock (R)</button>
+    <button id="btnPaper" disabled>📄 Paper (P)</button>
+    <button id="btnScissors" disabled>✂️ Scissors (S)</button>
+    <button id="btnAgain" disabled>Play again</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ===== Canvas setup (HiDPI) =====
+  const canvas = document.getElementById("canvas");
+  const ctx = canvas.getContext("2d");
+
+  function resizeCanvas() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, Math.floor(window.devicePixelRatio || 1));
+    canvas.width = Math.floor(rect.width * dpr);
+    canvas.height = Math.floor(rect.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // work in CSS pixels
+  }
+  window.addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  // ===== UI elements =====
+  const elStatus = document.getElementById("status");
+  const elHint = document.getElementById("hint");
+  const btnHost = document.getElementById("btnHost");
+  const btnJoin = document.getElementById("btnJoin");
+  const btnLeave = document.getElementById("btnLeave");
+  const joinCode = document.getElementById("joinCode");
+
+  const btnRock = document.getElementById("btnRock");
+  const btnPaper = document.getElementById("btnPaper");
+  const btnScissors = document.getElementById("btnScissors");
+  const btnAgain = document.getElementById("btnAgain");
+
+  function setHint(text) { elHint.textContent = text; }
+  function setStatus(text) { elStatus.textContent = text; }
+
+  // ===== Networking =====
+  // Uses same origin as server (http://localhost:8080). If hosting elsewhere, update URL.
+  const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+  let ws = null;
+
+  // room / role
+  let roomCode = null;
+  let role = null; // "host" or "join"
+  let peerConnected = false;
+
+  function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+    ws = new WebSocket(wsUrl);
+    ws.addEventListener("open", () => {
+      setStatus("Connected");
+      setHint("Host a room or join with a code.");
+      updateButtons();
+    });
+
+    ws.addEventListener("close", () => {
+      setStatus("Disconnected");
+      setHint("Server disconnected. Refresh or restart the server.");
+      roomCode = null; role = null; peerConnected = false;
+      resetRound(true);
+      updateButtons();
+    });
+
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+
+      if (msg.type === "error") {
+        setHint("Error: " + msg.message);
+        return;
+      }
+
+      if (msg.type === "roomCreated") {
+        roomCode = msg.code;
+        role = "host";
+        peerConnected = false;
+        setStatus(`Hosting ${roomCode}`);
+        setHint("Share the code with your friend so they can join.");
+        resetRound(true);
+        updateButtons();
+        return;
+      }
+
+      if (msg.type === "peerJoined") {
+        peerConnected = true;
+        setHint("Player joined! Pick your move.");
+        updateButtons();
+        return;
+      }
+
+      if (msg.type === "joined") {
+        roomCode = msg.code;
+        role = "join";
+        peerConnected = true; // host exists
+        setStatus(`Joined ${roomCode}`);
+        setHint("Connected! Pick your move.");
+        resetRound(true);
+        updateButtons();
+        return;
+      }
+
+      if (msg.type === "peerLeft") {
+        peerConnected = false;
+        setHint("Other player left the room.");
+        resetRound(true);
+        updateButtons();
+        return;
+      }
+
+      // Gameplay relay:
+      if (msg.type === "move") {
+        // msg.from is "host"/"join"
+        onPeerMove(msg.from, msg.choice);
+      }
+      if (msg.type === "ready") {
+        onPeerReady(msg.from);
+      }
+      if (msg.type === "playAgain") {
+        onPeerPlayAgain(msg.from);
+      }
+    });
+  }
+
+  function send(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify(obj));
+  }
+
+  connectWs();
+
+  // ===== Game State =====
+  const CHOICES = ["rock", "paper", "scissors"];
+
+  let myChoice = null;
+  let peerChoice = null;
+
+  let myLocked = false;
+  let peerLocked = false;
+
+  let myReadyAgain = false;
+  let peerReadyAgain = false;
+
+  let scoreMe = 0;
+  let scorePeer = 0;
+
+  let reveal = false;
+  let lastResult = "Waiting…"; // "You win!" / "You lose!" / "Tie!"
+
+  function resetRound(keepScore) {
+    myChoice = null;
+    peerChoice = null;
+    myLocked = false;
+    peerLocked = false;
+    myReadyAgain = false;
+    peerReadyAgain = false;
+    reveal = false;
+    lastResult = "Waiting…";
+    if (!keepScore) { scoreMe = 0; scorePeer = 0; }
+  }
+
+  function canPlay() {
+    return !!roomCode && !!role && peerConnected;
+  }
+
+  function updateButtons() {
+    const playable = canPlay();
+    btnLeave.disabled = !(roomCode && role);
+    btnRock.disabled = !playable || myLocked || reveal;
+    btnPaper.disabled = !playable || myLocked || reveal;
+    btnScissors.disabled = !playable || myLocked || reveal;
+
+    btnAgain.disabled = !(playable && reveal) || myReadyAgain;
+    btnHost.disabled = !(ws && ws.readyState === WebSocket.OPEN) || (roomCode && role);
+    btnJoin.disabled = !(ws && ws.readyState === WebSocket.OPEN) || (roomCode && role);
+    joinCode.disabled = !(ws && ws.readyState === WebSocket.OPEN) || (roomCode && role);
+  }
+
+  function outcome(a, b) {
+    if (a === b) return 0;
+    if (
+      (a === "rock" && b === "scissors") ||
+      (a === "paper" && b === "rock") ||
+      (a === "scissors" && b === "paper")
+    ) return 1;
+    return -1;
+  }
+
+  function lockIn(choice) {
+    if (!canPlay() || myLocked || reveal) return;
+    myChoice = choice;
+    myLocked = true;
+    setHint("Locked in! Waiting for the other player...");
+    send({ type: "move", choice });
+    send({ type: "ready" });
+    updateButtons();
+    maybeReveal();
+  }
+
+  function onPeerMove(from, choice) {
+    peerChoice = choice;
+    // do not reveal immediately; we wait until both "ready"
+    maybeReveal();
+  }
+
+  function onPeerReady(from) {
+    peerLocked = true;
+    maybeReveal();
+  }
+
+  function maybeReveal() {
+    if (reveal) return;
+    if (!(myLocked && peerLocked && myChoice && peerChoice)) return;
+
+    reveal = true;
+    const r = outcome(myChoice, peerChoice);
+    if (r === 1) { lastResult = "You win!"; scoreMe++; }
+    else if (r === -1) { lastResult = "You lose!"; scorePeer++; }
+    else { lastResult = "Tie!"; }
+
+    setHint("Round complete. Hit Play again to start the next round.");
+    updateButtons();
+  }
+
+  function playAgain() {
+    if (!canPlay() || !reveal || myReadyAgain) return;
+    myReadyAgain = true;
+    send({ type: "playAgain" });
+    setHint("Waiting for the other player to play again…");
+    updateButtons();
+    maybeStartNextRound();
+  }
+
+  function onPeerPlayAgain(from) {
+    peerReadyAgain = true;
+    maybeStartNextRound();
+  }
+
+  function maybeStartNextRound() {
+    if (!(myReadyAgain && peerReadyAgain)) return;
+    // start next round
+    myChoice = null; peerChoice = null;
+    myLocked = false; peerLocked = false;
+    myReadyAgain = false; peerReadyAgain = false;
+    reveal = false;
+    lastResult = "Waiting…";
+    setHint("Next round! Pick your move.");
+    updateButtons();
+  }
+
+  // ===== UI events =====
+  btnHost.addEventListener("click", () => {
+    connectWs();
+    send({ type: "createRoom" });
+    setHint("Creating room…");
+  });
+
+  btnJoin.addEventListener("click", () => {
+    connectWs();
+    const code = joinCode.value.toUpperCase().trim();
+    if (!code) {
+      setHint("Enter a room code to join.");
+      return;
+    }
+    send({ type: "joinRoom", code });
+    setHint("Joining room…");
+  });
+
+  btnLeave.addEventListener("click", () => {
+    send({ type: "leaveRoom" });
+    roomCode = null; role = null; peerConnected = false;
+    resetRound(true);
+    setStatus("Connected");
+    setHint("Left room. Host or join again.");
+    updateButtons();
+  });
+
+  btnRock.addEventListener("click", () => lockIn("rock"));
+  btnPaper.addEventListener("click", () => lockIn("paper"));
+  btnScissors.addEventListener("click", () => lockIn("scissors"));
+  btnAgain.addEventListener("click", playAgain);
+
+  window.addEventListener("keydown", (e) => {
+    if (e.repeat) return;
+    const k = e.key.toLowerCase();
+    if (k === "r") lockIn("rock");
+    if (k === "p") lockIn("paper");
+    if (k === "s") lockIn("scissors");
+    if (k === "enter") playAgain();
+  });
+
+  // ===== Canvas rendering =====
+  function drawRoundedRect(x, y, w, h, r) {
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+
+  function choiceToEmoji(choice) {
+    if (!choice) return "❔";
+    if (choice === "rock") return "🪨";
+    if (choice === "paper") return "📄";
+    if (choice === "scissors") return "✂️";
+    return "❔";
+  }
+
+  function draw() {
+    const w = canvas.getBoundingClientRect().width;
+    const h = canvas.getBoundingClientRect().height;
+
+    // clear
+    ctx.clearRect(0, 0, w, h);
+
+    // Title
+    ctx.font = "600 20px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.fillText("Rock • Paper • Scissors", 24, 40);
+
+    // Room info
+    ctx.font = "14px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+    ctx.fillStyle = "rgba(255,255,255,0.70)";
+    const roomText = roomCode ? `ROOM: ${roomCode} (${role || "?"})` : "ROOM: —";
+    ctx.fillText(roomText, 24, 64);
+
+    // Big panels for each player
+    const pad = 24;
+    const panelW = (w - pad*3) / 2;
+    const panelH = h - 110;
+    const y0 = 90;
+
+    // Left = You, Right = Opponent
+    const meX = pad;
+    const opX = pad*2 + panelW;
+
+    // Panel background
+    ctx.fillStyle = "rgba(255,255,255,0.06)";
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 1;
+
+    drawRoundedRect(meX, y0, panelW, panelH, 18);
+    ctx.fill(); ctx.stroke();
+
+    drawRoundedRect(opX, y0, panelW, panelH, 18);
+    ctx.fill(); ctx.stroke();
+
+    // Labels + scores
+    ctx.font = "600 16px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.90)";
+    ctx.fillText("You", meX + 18, y0 + 28);
+    ctx.fillText("Opponent", opX + 18, y0 + 28);
+
+    ctx.font = "14px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.fillText(`Score: ${scoreMe}`, meX + 18, y0 + 52);
+    ctx.fillText(`Score: ${scorePeer}`, opX + 18, y0 + 52);
+
+    // Connection status
+    ctx.fillStyle = peerConnected ? "rgba(180,255,200,0.85)" : "rgba(255,200,180,0.85)";
+    ctx.fillText(peerConnected ? "Connected" : "Waiting…", opX + 18, y0 + 72);
+
+    // Draw choices
+    const meShown = reveal ? myChoice : (myLocked ? "locked" : null);
+    const opShown = reveal ? peerChoice : (peerLocked ? "locked" : null);
+
+    function drawChoice(cx, cy, label, shown) {
+      // big emoji
+      ctx.textAlign = "center";
+      ctx.font = "72px system-ui";
+      ctx.fillStyle = "rgba(255,255,255,0.95)";
+      const emoji = (shown === "locked") ? "🔒" : choiceToEmoji(shown);
+      ctx.fillText(emoji, cx, cy);
+
+      ctx.font = "14px system-ui";
+      ctx.fillStyle = "rgba(255,255,255,0.70)";
+      ctx.fillText(label, cx, cy + 56);
+
+      ctx.textAlign = "left";
+    }
+
+    drawChoice(meX + panelW/2, y0 + panelH/2 - 10, myLocked ? "Locked in" : "Choose a move", meShown);
+    drawChoice(opX + panelW/2, y0 + panelH/2 - 10, peerLocked ? "Locked in" : "Waiting", opShown);
+
+    // Result banner
+    ctx.textAlign = "center";
+    drawRoundedRect(w/2 - 190, y0 + panelH - 78, 380, 52, 16);
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.10)";
+    ctx.stroke();
+
+    ctx.font = "700 18px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.fillText(reveal ? lastResult : "Waiting for both players…", w/2, y0 + panelH - 44);
+
+    ctx.textAlign = "left";
+
+    // Footer tips
+    ctx.font = "13px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.60)";
+    ctx.fillText("Keys: R / P / S to choose, Enter to play again", 24, h - 18);
+
+    requestAnimationFrame(draw);
+  }
+
+  draw();
+  updateButtons();
+})();
+</script>
+</body>
+</html>
